@@ -50,14 +50,14 @@ The app is available at **http://localhost:8000**. Venue cache is persisted in a
 
 ### Agent sandbox (Docker Sandboxes)
 
-The development environment for coding agents is a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) mixin kit in `.sbx/kit/`, layered on the built-in `claude` agent:
+The development environment for coding agents is a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) v3 mixin kit in `.sbx/kit/` (sbx >= 0.51), layered on the stock `shell` workload together with Docker's published Claude Code mixin:
 
 ```bash
-sbx create --name turnbeutel --kit ./.sbx/kit claude .
+sbx create --name turnbeutel --kit sbx/claude-mixin --kit ./.sbx/kit shell .
 sbx run turnbeutel
 ```
 
-The kit installs Node 24, headless Chromium (Playwright), zsh and dev tools on top of the stock template (Python 3.14, uv, gh, Docker), and declares the network egress the project needs (USC API, GitHub, npm/PyPI/uv, Ubuntu/Node/Playwright downloads, VS Code server). Kit changes take effect on sandbox re-creation.
+The kit installs Node 24, headless Chromium (Playwright), zsh and dev tools on top of the `shell` workload (Debian 13, uv, gh, Docker; uv fetches Python 3.14), and declares the network egress the project needs (USC API, GitHub, npm/PyPI/uv, Debian/Node/Playwright downloads, VS Code server). Kit changes take effect on sandbox re-creation.
 
 ### Manual start (without make)
 

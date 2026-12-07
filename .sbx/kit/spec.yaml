@@ -1,67 +1,136 @@
-# Docker Sandboxes (sbx) mixin for Turnbeutel, layered on the built-in claude
-# agent:  sbx create --kit ./.sbx/kit claude .
-# Replaces the old .devcontainer: the toolchain is installed by
-# files/home/.turnbeutel-kit/install.sh, and egress is the host-enforced
-# allowlist below instead of an in-container iptables firewall.
-schemaVersion: "2"
+# syntax=docker/sandbox-kit:3
+# Docker Sandboxes (sbx >= 0.51) v3 mixin for Turnbeutel. Layer it on the
+# stock `shell` workload together with Docker's published claude mixin:
+#
+#   sbx create --name turnbeutel --kit sbx/claude-mixin --kit ./.sbx/kit shell .
+#
+# Replaces the old .devcontainer: the toolchain is installed by the install
+# hook below, and egress is the host-enforced allowlist instead of an
+# in-container iptables firewall. The `shell` workload is Debian 13 (docker
+# engine, git, gh, uv, python); this kit adds Node 24, Playwright Chromium,
+# zsh and dev tools. Kit changes take effect on sandbox re-creation.
+schemaVersion: "3"
 kind: mixin
-name: turnbeutel
 displayName: Turnbeutel dev environment
 description: Node 24, Playwright Chromium, zsh, and egress for the USC API, package registries and VS Code.
-requires:
-  agent: claude
+# Order after the agent mixins (if present) without requiring a specific one.
+integrates: ["claude", "codex"]
 
-permissions:
-  network:
-    allow:
-      # Urban Sports Club (the upstream API this app proxies)
-      - urbansportsclub.com
-      - "*.urbansportsclub.com"
-      # GitHub (git, gh, release downloads)
-      - github.com
-      - api.github.com
-      - codeload.github.com
-      - objects.githubusercontent.com
-      - release-assets.githubusercontent.com
-      - raw.githubusercontent.com
-      # Package registries / toolchains
-      - registry.npmjs.org
-      - nodejs.org
-      - pypi.org
-      - files.pythonhosted.org
-      - astral.sh
-      - archive.ubuntu.com
-      - security.ubuntu.com
-      - ports.ubuntu.com
-      - download.docker.com
-      # Playwright browser downloads
-      - cdn.playwright.dev
-      - playwright.download.prss.microsoft.com
-      # VS Code server (Remote-SSH installs it from inside the sandbox) + extensions
-      - update.code.visualstudio.com
-      - vscode.download.prss.microsoft.com
-      - "*.vscode-cdn.net"
-      - marketplace.visualstudio.com
-      - "*.gallery.vsassets.io"
-      - vscode.blob.core.windows.net
+# Image-level environment: v3 has no `environment:` block — the overlay
+# image's ENV is merged into the workload's.
+build: |
+  FROM scratch
+  ENV NODE_OPTIONS="--max-old-space-size=4096" \
+      PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
+      EDITOR=nano \
+      VISUAL=nano \
+      POWERLEVEL9K_DISABLE_GITSTATUS=true
 
-environment:
-  variables:
-    NODE_OPTIONS: "--max-old-space-size=4096"
-    PLAYWRIGHT_BROWSERS_PATH: /opt/pw-browsers
-    EDITOR: nano
-    VISUAL: nano
-    POWERLEVEL9K_DISABLE_GITSTATUS: "true"
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow: &egress
+          # Urban Sports Club (the upstream API this app proxies)
+          - urbansportsclub.com
+          - "*.urbansportsclub.com"
+          # GitHub (git, gh, release downloads, uv's Python builds)
+          - github.com
+          - api.github.com
+          - codeload.github.com
+          - objects.githubusercontent.com
+          - release-assets.githubusercontent.com
+          - raw.githubusercontent.com
+          # Package registries / toolchains
+          - registry.npmjs.org
+          - nodejs.org
+          - pypi.org
+          - files.pythonhosted.org
+          - astral.sh
+          - deb.debian.org
+          - security.debian.org
+          - download.docker.com
+          # Playwright browser downloads
+          - cdn.playwright.dev
+          - playwright.download.prss.microsoft.com
+          # VS Code server (Remote-SSH installs it from inside the sandbox) + extensions
+          - update.code.visualstudio.com
+          - vscode.download.prss.microsoft.com
+          - "*.vscode-cdn.net"
+          - marketplace.visualstudio.com
+          - "*.gallery.vsassets.io"
+          - vscode.blob.core.windows.net
+      install:
+        allow: *egress
 
-setup:
-  install:
-    - command: sh /home/agent/.turnbeutel-kit/install.sh
-      user: "0"
-      description: Install Node 24, Playwright Chromium, zsh and dev tools
-  startup:
-    - command:
-        - sh
-        - -c
-        - 'cd "$WORKSPACE_DIR" || exit 0; [ -d frontend/node_modules ] || npm ci --prefix frontend --no-audit --no-fund'
-      background: true
-      description: Install frontend dev dependencies (ESLint) if missing
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - description: Install Node 24, Playwright Chromium, zsh and dev tools
+          user: "0"
+          command: |
+            set -eu
+            PLAYWRIGHT_VERSION=1.64.0 # must match .claude/skills/verify
+            NODE_MAJOR=24             # matches CI (.github/workflows)
+            export DEBIAN_FRONTEND=noninteractive
+
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              curl ca-certificates zsh fzf less man-db unzip gnupg2 nano vim \
+              procps iproute2 bind9-dnsutils git-delta xz-utils
+
+            # Node: latest $NODE_MAJOR into /usr/local (ahead of /usr/bin on
+            # PATH), checksum-verified.
+            case "$(dpkg --print-architecture)" in
+              amd64) node_arch=x64 ;;
+              arm64) node_arch=arm64 ;;
+              *) echo "unsupported architecture" >&2; exit 1 ;;
+            esac
+            tmp=$(mktemp -d)
+            base="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"
+            curl -fsSL "$base/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt"
+            tarball=$(awk -v a="linux-${node_arch}.tar.xz" '$2 ~ a"$" {print $2}' "$tmp/SHASUMS256.txt")
+            curl -fsSL "$base/$tarball" -o "$tmp/$tarball"
+            (cd "$tmp" && grep " $tarball\$" SHASUMS256.txt | sha256sum -c -)
+            tar -xJf "$tmp/$tarball" -C /usr/local --strip-components=1 \
+              --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md
+            rm -rf "$tmp"
+
+            # Headless Chromium for in-sandbox verification (see
+            # .claude/skills/verify), at a fixed system path so any
+            # playwright-core install finds it.
+            # Throwaway npm cache: hooks run as root with HOME=/home/agent, so
+            # the default cache would leave a root-owned ~/.npm that breaks
+            # the agent's own npm.
+            npm_cache=$(mktemp -d)
+            PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers npm_config_cache="$npm_cache" \
+              /usr/local/bin/npx --yes "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium
+            rm -rf "$npm_cache"
+            chmod -R a+rX /opt/pw-browsers
+
+            # The Makefile expects uv at ~/.local/bin/uv (and would
+            # curl-install it there); the workload ships uv on PATH.
+            install -d -o agent -g agent /home/agent/.local /home/agent/.local/bin
+            ln -sf "$(command -v uv)" /home/agent/.local/bin/uv
+
+            # zsh + oh-my-zsh/powerlevel10k, as in the old devcontainer. Bash
+            # picks up the sandbox's shell init via BASH_ENV; zsh has to
+            # source it explicitly.
+            su agent -c 'sh -c "$(curl -fsSL https://github.com/deluan/zsh-in-docker/releases/download/v1.2.0/zsh-in-docker.sh)" -- \
+              -p git -p fzf \
+              -a "[ -f /etc/sandbox-persistent.sh ] && . /etc/sandbox-persistent.sh" \
+              -a "source /usr/share/doc/fzf/examples/key-bindings.zsh" \
+              -a "source /usr/share/doc/fzf/examples/completion.zsh" \
+              -x'
+            usermod -s /usr/bin/zsh agent  # chsh fails PAM auth in hooks
+
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+      startup:
+        - description: Install frontend dev dependencies (ESLint) if missing
+          background: true
+          env: [WORKSPACE_DIR]
+          command:
+            - sh
+            - -c
+            - 'cd "$WORKSPACE_DIR" || exit 0; [ -d frontend/node_modules ] || npm ci --prefix frontend --no-audit --no-fund'
